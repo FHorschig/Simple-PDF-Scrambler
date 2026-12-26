@@ -433,5 +433,691 @@ class TestPDFIntegration(unittest.TestCase):
             self.assertIn("04.06.2046-03.07.2046", extracted)
 
 
+class TestKeepRegexRE2(unittest.TestCase):
+    IBAN_REGEX = r"\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}(?: \d{4}){1,6}(?: \d{1,4})?|[A-Z0-9]{11,30})\b"
+    DE_IBAN_REGEX = r"\bDE\d{2}(?: ?\d{4}){4} ?\d{2}\b"
+
+    def setUp(self):
+        self.scrambler = sp.VigenereScrambler("RegexKey")
+        self.offset = sp.parse_date_offset("3d 5m & 22y")
+
+    def _xform(self, text, keep_regexes):
+        return sp.transform_text(
+            text,
+            scrambler=self.scrambler,
+            date_offset=self.offset,
+            reference_year=2024,
+            keep_regexes=keep_regexes,
+        )
+
+    def test_international_iban_regex_case_insensitive(self):
+        ibans = [
+            "DE89 3704 0044 0532 0130 00",
+            "de89 3704 0044 0532 0130 00",
+            "DE89370400440532013000",
+            "GB29 NWBK 6016 1331 9268 19",
+            "NL91 ABNA 0417 1643 00",
+            "IT60 X054 2811 1010 0000 0123 456",
+            "CH93 0076 2011 6238 5295 7",
+            "FR76 3000 6000 0112 3456 7890 189",
+            "NO93 8601 1117 947",
+            "BE68 5390 0754 7034",
+        ]
+        for iban in ibans:
+            self.assertEqual(
+                self._xform(iban, [self.IBAN_REGEX]),
+                iban,
+                msg="IBAN was not preserved: {!r}".format(iban),
+            )
+
+    def test_german_iban_shorthand_regex(self):
+        for iban in (
+            "DE89 3704 0044 0532 0130 00",
+            "de89 3704 0044 0532 0130 00",
+            "DE89370400440532013000",
+        ):
+            self.assertEqual(self._xform(iban, [self.DE_IBAN_REGEX]), iban)
+
+    def test_iban_regex_does_not_swallow_trailing_words(self):
+        cases = [
+            ("AT61 1904 3002 3457 3201 BIC", "AT61 1904 3002 3457 3201", ("BIC",)),
+            (
+                "AT61 1904 3002 3457 3201 Frau Müller",
+                "AT61 1904 3002 3457 3201",
+                ("Frau", "Müller"),
+            ),
+            (
+                "DE89 3704 0044 0532 0130 00 Max Mustermann",
+                "DE89 3704 0044 0532 0130 00",
+                ("Max", "Mustermann"),
+            ),
+        ]
+        for text, iban, should_scramble in cases:
+            out = self._xform(text, [self.IBAN_REGEX])
+            self.assertTrue(
+                out.startswith(iban + " "),
+                msg="Expected IBAN prefix {!r} in {!r}".format(iban, out),
+            )
+            for word in should_scramble:
+                self.assertNotIn(word, out)
+
+    def test_keep_regex_priority_over_date_shifting(self):
+        out = self._xform("ref-2024-01-31", [r"REF-\d{4}-\d{2}-\d{2}"])
+        self.assertEqual(out, "ref-2024-01-31")
+
+    def test_zero_length_regex_match_ignored(self):
+        out = self._xform("Max Mustermann", [r"\b", r"^"])
+        self.assertNotIn("Max", out)
+        self.assertNotIn("Mustermann", out)
+        self.assertEqual(len(out), len("Max Mustermann"))
+
+    def test_invalid_or_non_re2_regex_raises_value_error(self):
+        for bad in (r"(?=foo)bar", r"[unclosed", r"(a)\1"):
+            with self.assertRaises(ValueError, msg="Should reject: {!r}".format(bad)):
+                self._xform("foobar", [bad])
+
+    def test_cli_keep_regex_and_file_end_to_end(self):
+        script = os.path.join(SCRIPT_DIR, "scramble_pdf.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = os.path.join(tmp, "iban.pdf")
+            out = os.path.join(tmp, "iban_out.pdf")
+            regex_file = os.path.join(tmp, "keep.re2")
+
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                fitz.Point(50, 80),
+                "DE89 3704 0044 0532 0130 00 Max Mustermann",
+                fontsize=10,
+                fontname="helv",
+            )
+            page.insert_text(
+                fitz.Point(50, 100),
+                "de89 3704 0044 0532 0130 00 Erika Musterfrau",
+                fontsize=10,
+                fontname="helv",
+            )
+            page.insert_text(
+                fitz.Point(50, 120),
+                "Referenz ref-2024-01-31",
+                fontsize=10,
+                fontname="helv",
+            )
+            doc.set_metadata(
+                {
+                    "title": "Konto DE89 3704 0044 0532 0130 00 Max Mustermann",
+                }
+            )
+            doc.save(inp)
+            doc.close()
+
+            with open(regex_file, "w", encoding="utf-8") as fh:
+                fh.write("# Keep custom reference codes with dates intact\n")
+                fh.write("\n")
+                fh.write(r"REF-\d{4}-\d{2}-\d{2}" + "\n")
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    inp,
+                    "-o",
+                    out,
+                    "-k",
+                    "CliRegexKey",
+                    "-d",
+                    "3d 5m & 22y",
+                    "--keep-regex",
+                    self.IBAN_REGEX,
+                    "--keep-regex-file",
+                    regex_file,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            res = fitz.open(out)
+            extracted = res[0].get_text("text")
+            raw_content = res[0].read_contents().decode("latin-1", errors="ignore")
+            meta_title = res.metadata.get("title", "")
+            res.close()
+
+            self.assertIn("DE89 3704 0044 0532 0130 00", extracted)
+            self.assertIn("de89 3704 0044 0532 0130 00", extracted)
+            self.assertIn("ref-2024-01-31", extracted)
+            self.assertIn("DE89 3704 0044 0532 0130 00", meta_title)
+            for secret in ("Max", "Mustermann", "Erika", "Musterfrau", "Referenz"):
+                self.assertNotIn(secret, extracted)
+                self.assertNotIn(secret, raw_content)
+            self.assertNotIn("Mustermann", meta_title)
+
+            # Invalid / non-RE2 regex via CLI must exit with code 1
+            bad_proc = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    inp,
+                    "-o",
+                    os.path.join(tmp, "bad.pdf"),
+                    "-k",
+                    "CliRegexKey",
+                    "--keep-regex",
+                    r"(?=DE)DE89",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_proc.returncode, 1)
+            self.assertIn("RE2", bad_proc.stderr)
+
+
+class TestIBANReplacement(unittest.TestCase):
+    def setUp(self):
+        self.scrambler = sp.VigenereScrambler("IbanKey")
+        self.offset = sp.parse_date_offset("3d 5m & 22y")
+
+    def _xform(self, text, **kwargs):
+        return sp.transform_text(
+            text,
+            scrambler=self.scrambler,
+            date_offset=self.offset,
+            reference_year=2024,
+            **kwargs,
+        )
+
+    def test_default_test_ibans_are_valid(self):
+        self.assertEqual(len(sp.DEFAULT_TEST_IBANS), 4)
+        for iban in sp.DEFAULT_TEST_IBANS:
+            self.assertTrue(
+                sp.is_valid_iban(iban), msg="Invalid default test IBAN: {!r}".format(iban)
+            )
+
+    def test_replaces_valid_ibans_deterministically_preserving_format_and_case(self):
+        spaced = "DE89 3704 0044 0532 0130 00"
+        compact = "DE89370400440532013000"
+        lower_spaced = "de89 3704 0044 0532 0130 00"
+
+        out_spaced = self._xform(spaced)
+        out_compact = self._xform(compact)
+        out_lower = self._xform(lower_spaced)
+
+        # Originals must be replaced
+        self.assertNotEqual(out_spaced, spaced)
+        self.assertNotEqual(out_compact, compact)
+        self.assertNotEqual(out_lower, lower_spaced)
+
+        # All replacements must be valid IBANs in the default pool
+        canon_spaced = "".join(out_spaced.split()).upper()
+        canon_compact = "".join(out_compact.split()).upper()
+        canon_lower = "".join(out_lower.split()).upper()
+        self.assertIn(canon_spaced, sp.DEFAULT_TEST_IBANS)
+        self.assertTrue(sp.is_valid_iban(out_spaced))
+        self.assertTrue(sp.is_valid_iban(out_compact))
+        self.assertTrue(sp.is_valid_iban(out_lower))
+
+        # Same original IBAN always maps to the same canonical test IBAN
+        self.assertEqual(canon_spaced, canon_compact)
+        self.assertEqual(canon_spaced, canon_lower)
+
+        # Formatting (spaced vs compact) and case preserved
+        self.assertIn(" ", out_spaced)
+        self.assertNotIn(" ", out_compact)
+        self.assertTrue(out_lower.islower())
+        self.assertTrue(out_spaced.isupper())
+
+        # Multiple distinct valid IBANs also get valid replacements from the pool
+        for iban in (
+            "GB29 NWBK 6016 1331 9268 19",
+            "AT61 1904 3002 3457 3201",
+            "CH93 0076 2011 6238 5295 7",
+        ):
+            out = self._xform(iban)
+            self.assertNotEqual(out, iban)
+            self.assertTrue(sp.is_valid_iban(out))
+            self.assertIn("".join(out.split()).upper(), sp.DEFAULT_TEST_IBANS)
+
+    def test_trailing_words_still_scrambled(self):
+        out = self._xform("AT61 1904 3002 3457 3201 Frau Müller")
+        self.assertNotIn("AT61", out)
+        self.assertNotIn("Frau", out)
+        self.assertNotIn("Müller", out)
+        # Replaced IBAN at the start passes MOD-97
+        parts = out.split()
+        iban_part = " ".join(parts[:-2])
+        self.assertTrue(sp.is_valid_iban(iban_part))
+
+    def test_non_iban_ids_not_replaced_with_test_iban(self):
+        for non_iban in ("DE98ZZZ09999999999", "RE202401010000123"):
+            out = self._xform(non_iban)
+            canon = "".join(out.split()).upper()
+            self.assertNotIn(canon, sp.DEFAULT_TEST_IBANS)
+
+    def test_keep_regex_precedence_over_iban_replacement(self):
+        iban = "DE89 3704 0044 0532 0130 00"
+        out = self._xform(iban, keep_regexes=[sp.IBAN_RE2_PATTERN])
+        self.assertEqual(out, iban)
+
+    def test_disable_replace_ibans_scrambles_letters(self):
+        iban = "DE89 3704 0044 0532 0130 00"
+        out = self._xform(iban, replace_ibans=False)
+        self.assertNotIn("DE89", out)
+        canon = "".join(out.split()).upper()
+        self.assertNotIn(canon, sp.DEFAULT_TEST_IBANS)
+
+    def test_custom_test_ibans_and_validation(self):
+        custom = ["BE68539007547034"]
+        out = self._xform("DE89 3704 0044 0532 0130 00", test_ibans=custom)
+        self.assertEqual(out, "BE68 5390 0754 7034")
+        with self.assertRaises(ValueError):
+            self._xform("DE89 3704 0044 0532 0130 00", test_ibans=["DE00123456789012345678"])
+        with self.assertRaises(ValueError):
+            self._xform("DE89 3704 0044 0532 0130 00", test_ibans=[])
+
+    def test_cli_iban_replacement_end_to_end(self):
+        script = os.path.join(SCRIPT_DIR, "scramble_pdf.py")
+        orig_spaced = "DE89 3704 0044 0532 0130 00"
+        orig_compact = "DE89370400440532013000"
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = os.path.join(tmp, "stmt_iban.pdf")
+            out = os.path.join(tmp, "stmt_iban_out.pdf")
+
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                fitz.Point(50, 80),
+                "IBAN: " + orig_spaced,
+                fontsize=10,
+                fontname="helv",
+            )
+            page.insert_text(
+                fitz.Point(50, 100),
+                "Ref: " + orig_compact + " Max Mustermann",
+                fontsize=10,
+                fontname="helv",
+            )
+            page.insert_text(
+                fitz.Point(420, 100),
+                "1.234,56 EUR",
+                fontsize=10,
+                fontname="helv",
+            )
+            doc.set_metadata({"title": "Auszug " + orig_spaced})
+            doc.save(inp)
+            doc.close()
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    inp,
+                    "-o",
+                    out,
+                    "-k",
+                    "CliIbanKey",
+                    "-d",
+                    "3d 5m & 22y",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            res = fitz.open(out)
+            extracted = res[0].get_text("text")
+            raw_content = res[0].read_contents().decode("latin-1", errors="ignore")
+            meta_title = res.metadata.get("title", "")
+            res.close()
+
+            expected_canon = "".join(
+                sp._select_test_iban(orig_compact, "CliIbanKey", sp.DEFAULT_TEST_IBANS).split()
+            ).upper()
+            expected_spaced = " ".join(
+                expected_canon[i : i + 4] for i in range(0, len(expected_canon), 4)
+            )
+
+            self.assertNotIn(orig_spaced, extracted)
+            self.assertNotIn(orig_compact, extracted)
+            self.assertNotIn(orig_spaced, raw_content)
+            self.assertNotIn(orig_compact, raw_content)
+            self.assertNotIn(orig_spaced, meta_title)
+            self.assertIn(expected_spaced, extracted)
+            self.assertIn(expected_canon, extracted)
+            self.assertIn(expected_spaced, meta_title)
+            self.assertIn("1.234,56 EUR", extracted)
+            self.assertNotIn("Max", extracted)
+            self.assertNotIn("Mustermann", extracted)
+
+            # Invalid custom test IBAN via CLI must exit with code 1
+            bad_proc = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    inp,
+                    "-o",
+                    os.path.join(tmp, "bad.pdf"),
+                    "-k",
+                    "CliIbanKey",
+                    "--test-ibans",
+                    "DE00123456789012345678",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_proc.returncode, 1)
+            self.assertIn("MOD-97", bad_proc.stderr)
+
+
+class TestCSVScrambling(unittest.TestCase):
+    def test_german_bank_csv_cp1252_semicolon_quote_all_crlf(self):
+        import csv
+
+        orig_spaced_iban = "DE89 3704 0044 0532 0130 00"
+        orig_compact_iban = "AT611904300234573201"
+        sepa_creditor_id = "DE98ZZZ09999999999"
+
+        rows = [
+            ["Umsatzexport", "01.01.2024-31.01.2024", "", "", "", ""],
+            ["Datum", "Valuta", "Name", "IBAN", "Verwendungszweck", "Betrag", "Währung"],
+            ["15.01.2024", "15.01.", "Jörg Groß-Schäfer", orig_spaced_iban, "Gehalt Acme GmbH", "2.500,00", "EUR"],
+            ["18.01.2024", "18.01.", "Miete Müller", orig_compact_iban, "SEPA " + sepa_creditor_id + " 20 €", "-1.150,50", "EUR"],
+            ["22.01.2024", "22.01.", "Supermarkt Süd", orig_spaced_iban, "Einkauf", "-89,50", "EUR"],
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = os.path.join(tmp, "de_bank.csv")
+            out = os.path.join(tmp, "de_bank_out.csv")
+            buf = "\r\n".join(
+                ";".join('"' + c.replace('"', '""') + '"' for c in r) for r in rows
+            ) + "\r\n"
+            with open(inp, "wb") as fh:
+                fh.write(buf.encode("cp1252"))
+
+            offset = sp.parse_date_offset("3d 5m & 22y")
+            changes = sp.scramble_csv(
+                input_path=inp,
+                output_path=out,
+                key="CsvParityKey",
+                date_offset=offset,
+            )
+            self.assertGreater(len(changes), 0)
+
+            with open(out, "rb") as fh:
+                raw_out = fh.read()
+
+            # Must remain cp1252, CRLF, QUOTE_ALL, semicolon-delimited
+            self.assertIn(b"\r\n", raw_out)
+            text_out = raw_out.decode("cp1252")
+            self.assertNotIn("b'\xef\xbb\xbf'", repr(raw_out[:3]))
+            lines_out = [ln for ln in text_out.split("\r\n") if ln]
+            self.assertEqual(len(lines_out), len(rows))
+            for ln in lines_out:
+                self.assertTrue(ln.startswith('"') and ln.endswith('"'))
+                self.assertIn(";", ln)
+
+            parsed_rows = list(csv.reader(lines_out, delimiter=";", quotechar='"'))
+            # Date range and full/short dates shifted
+            self.assertEqual(parsed_rows[0][1], "04.06.2046-03.07.2046")
+            self.assertEqual(parsed_rows[2][0], "18.06.2046")
+            self.assertEqual(parsed_rows[2][1], "18.06.")
+            self.assertEqual(parsed_rows[3][0], "21.06.2046")
+            self.assertEqual(parsed_rows[4][0], "25.06.2046")
+
+            # No umlaut/eszett leakage in scrambled names
+            for forbidden in ("ö", "ß", "ä", "ü", "Jörg", "Müller", "Süd", "Gehalt"):
+                self.assertNotIn(forbidden, parsed_rows[2][2] + parsed_rows[3][2] + parsed_rows[4][2])
+
+            # Amounts intact and exact sum validates
+            amounts = [
+                Decimal(r[5].replace(".", "").replace(",", "."))
+                for r in parsed_rows[2:]
+            ]
+            self.assertEqual(amounts, [Decimal("2500.00"), Decimal("-1150.50"), Decimal("-89.50")])
+            self.assertEqual(sum(amounts), Decimal("1260.00"))
+            self.assertIn("20 €", parsed_rows[3][4])
+
+            # Standalone EUR currency column preserved
+            for r in parsed_rows[2:]:
+                self.assertEqual(r[6], "EUR")
+
+            # Valid IBANs deterministically replaced; formatting preserved
+            rep_spaced_1 = parsed_rows[2][3]
+            rep_spaced_2 = parsed_rows[4][3]
+            rep_compact = parsed_rows[3][3]
+            self.assertEqual(rep_spaced_1, rep_spaced_2)
+            self.assertIn(" ", rep_spaced_1)
+            self.assertNotIn(" ", rep_compact)
+            self.assertTrue(sp.is_valid_iban(rep_spaced_1))
+            self.assertTrue(sp.is_valid_iban(rep_compact))
+            self.assertNotEqual(rep_spaced_1, orig_spaced_iban)
+            self.assertNotEqual(rep_compact, orig_compact_iban)
+
+            # Non-IBAN SEPA Creditor ID not replaced by a test IBAN
+            for test_iban in sp.DEFAULT_TEST_IBANS:
+                self.assertNotIn(test_iban, parsed_rows[3][4])
+
+            # With keep_currency_codes=False, standalone EUR is scrambled
+            out_no_curr = os.path.join(tmp, "de_bank_nocurr.csv")
+            sp.scramble_csv(
+                input_path=inp,
+                output_path=out_no_curr,
+                key="CsvParityKey",
+                date_offset=offset,
+                keep_currency_codes=False,
+            )
+            with open(out_no_curr, "r", encoding="cp1252", newline="") as fh:
+                nocurr_rows = list(csv.reader(fh, delimiter=";", quotechar='"'))
+            self.assertNotEqual(nocurr_rows[2][6], "EUR")
+            self.assertEqual(len(nocurr_rows[2][6]), 3)
+
+    def test_us_csv_utf8_bom_lf_multiline_and_keep_header(self):
+        import csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = os.path.join(tmp, "us_bank.csv")
+            out = os.path.join(tmp, "us_bank_out.csv")
+            content = (
+                "Date,Description,Memo,Amount\n"
+                '03/05/2026,Acme Payroll,"Line one Max\nPaid on 03/05/2026","$1,234.56"\n'
+            )
+            with open(inp, "wb") as fh:
+                fh.write(content.encode("utf-8-sig"))
+
+            sp.scramble_csv(
+                input_path=inp,
+                output_path=out,
+                key="UsCsvKey",
+                date_offset=sp.parse_date_offset("3d 5m & 22y"),
+                date_order="mdy",
+                keep_header=True,
+            )
+
+            with open(out, "rb") as fh:
+                raw_out = fh.read()
+            self.assertTrue(raw_out.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", raw_out)
+            text_out = raw_out.decode("utf-8-sig")
+
+            rows_out = list(csv.reader(text_out.splitlines(keepends=True), delimiter=",", quotechar='"'))
+            # Header preserved verbatim
+            self.assertEqual(rows_out[0], ["Date", "Description", "Memo", "Amount"])
+            # MDY date shifted: 03/05/2026 + 3d 5m 22y -> 08/08/2048
+            self.assertEqual(rows_out[1][0], "08/08/2048")
+            self.assertNotIn("Acme", rows_out[1][1])
+            self.assertNotIn("Payroll", rows_out[1][1])
+            # Multiline memo remained a single cell with newline, scrambled text, shifted date
+            self.assertIn("\n", rows_out[1][2])
+            self.assertNotIn("Max", rows_out[1][2])
+            self.assertIn("08/08/2048", rows_out[1][2])
+            # Currency amount intact
+            self.assertEqual(rows_out[1][3], "$1,234.56")
+
+    def test_csv_keep_regex_keep_words_and_iban_options(self):
+        import csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = os.path.join(tmp, "opts.csv")
+            out = os.path.join(tmp, "opts_out.csv")
+            content = (
+                "IBAN,Ref,Owner,Amount\n"
+                "DE89 3704 0044 0532 0130 00,ref-2024-01-31,KeepMe Max,100.00 USD\n"
+            )
+            with open(inp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+
+            sp.scramble_csv(
+                input_path=inp,
+                output_path=out,
+                key="OptKey",
+                date_offset=sp.parse_date_offset("3d 5m & 22y"),
+                keep_header=True,
+                keep_words={"KeepMe"},
+                keep_regexes=[r"REF-\d{4}-\d{2}-\d{2}"],
+                test_ibans=["BE68539007547034"],
+            )
+            with open(out, "r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.reader(fh))
+            self.assertEqual(rows[1][0], "BE68 5390 0754 7034")
+            self.assertEqual(rows[1][1], "ref-2024-01-31")
+            self.assertTrue(rows[1][2].startswith("KeepMe "))
+            self.assertNotIn("Max", rows[1][2])
+            self.assertEqual(rows[1][3], "100.00 USD")
+
+            # Disable IBAN replacement
+            out_no_iban = os.path.join(tmp, "opts_no_iban.csv")
+            sp.scramble_csv(
+                input_path=inp,
+                output_path=out_no_iban,
+                key="OptKey",
+                date_offset=sp.parse_date_offset("3d 5m & 22y"),
+                keep_header=True,
+                replace_ibans=False,
+            )
+            with open(out_no_iban, "r", encoding="utf-8", newline="") as fh:
+                rows2 = list(csv.reader(fh))
+            self.assertNotEqual(rows2[1][0], "DE89 3704 0044 0532 0130 00")
+            self.assertNotIn(
+                "".join(rows2[1][0].split()).upper(), sp.DEFAULT_TEST_IBANS
+            )
+
+    def test_cross_format_pdf_csv_parity(self):
+        import csv
+
+        name = "Jörg Groß-Schäfer"
+        date_s = "15.01.2024"
+        iban = "DE89 3704 0044 0532 0130 00"
+        key = "SharedParityKey"
+        offset = sp.parse_date_offset("3d 5m & 22y")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_in = os.path.join(tmp, "p.pdf")
+            pdf_out = os.path.join(tmp, "p_out.pdf")
+            csv_in = os.path.join(tmp, "c.csv")
+            csv_out = os.path.join(tmp, "c_out.csv")
+
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(fitz.Point(50, 80), date_s, fontsize=10, fontname="helv")
+            page.insert_text(fitz.Point(140, 80), name, fontsize=10, fontname="helv")
+            page.insert_text(fitz.Point(320, 80), iban, fontsize=10, fontname="helv")
+            doc.save(pdf_in)
+            doc.close()
+
+            with open(csv_in, "w", encoding="utf-8", newline="") as fh:
+                fh.write("{},{},{}\n".format(date_s, name, iban))
+
+            sp.scramble_pdf(pdf_in, pdf_out, key=key, date_offset=offset)
+            sp.scramble_csv(csv_in, csv_out, key=key, date_offset=offset)
+
+            pdf_doc = fitz.open(pdf_out)
+            pdf_text = pdf_doc[0].get_text("text")
+            pdf_doc.close()
+
+            with open(csv_out, "r", encoding="utf-8", newline="") as fh:
+                csv_row = next(csv.reader(fh))
+
+            for cell in csv_row:
+                self.assertIn(cell, pdf_text)
+
+    def test_csv_cli_default_output_dry_run_inplace_and_tsv(self):
+        script = os.path.join(SCRIPT_DIR, "scramble_pdf.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_in = os.path.join(tmp, "stmt.csv")
+            with open(csv_in, "w", encoding="utf-8", newline="") as fh:
+                fh.write("Date,Name,Amount\n15.01.2024,Max Mustermann,42.50 EUR\n")
+            with open(csv_in, "rb") as fh:
+                orig_bytes = fh.read()
+
+            # Dry run
+            proc = subprocess.run(
+                [sys.executable, script, csv_in, "-k", "CliCsvKey", "-d", "3d 5m & 22y", "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("Total changed cells:", proc.stdout)
+            with open(csv_in, "rb") as fh:
+                self.assertEqual(fh.read(), orig_bytes)
+
+            # Default output <stem>_scrambled.csv
+            subprocess.run(
+                [sys.executable, script, csv_in, "-k", "CliCsvKey", "-d", "3d 5m & 22y", "--keep-header"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            default_out = os.path.join(tmp, "stmt_scrambled.csv")
+            self.assertTrue(os.path.exists(default_out))
+            with open(default_out, "r", encoding="utf-8") as fh:
+                out_text = fh.read()
+            self.assertIn("Date,Name,Amount", out_text)
+            self.assertIn("18.06.2046", out_text)
+            self.assertIn("42.50 EUR", out_text)
+            self.assertNotIn("Mustermann", out_text)
+
+            # In-place
+            subprocess.run(
+                [sys.executable, script, csv_in, "--in-place", "-k", "CliCsvKey", "-d", "3d 5m & 22y"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            with open(csv_in, "rb") as fh:
+                self.assertNotEqual(fh.read(), orig_bytes)
+
+            # --format csv on .txt and --delimiter tab on TSV
+            txt_in = os.path.join(tmp, "export.txt")
+            txt_out = os.path.join(tmp, "export_out.txt")
+            with open(txt_in, "w", encoding="utf-8", newline="") as fh:
+                fh.write("Date\tName\tAmount\n15.01.2024\tErika Musterfrau\t10.00 EUR\n")
+            subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    txt_in,
+                    "-o",
+                    txt_out,
+                    "--format",
+                    "csv",
+                    "--delimiter",
+                    "tab",
+                    "--keep-header",
+                    "-k",
+                    "CliCsvKey",
+                    "-d",
+                    "3d 5m & 22y",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            with open(txt_out, "r", encoding="utf-8") as fh:
+                tsv_text = fh.read()
+            self.assertIn("Date\tName\tAmount", tsv_text)
+            self.assertIn("18.06.2046\t", tsv_text)
+            self.assertIn("\t10.00 EUR", tsv_text)
+            self.assertNotIn("Musterfrau", tsv_text)
+
+
 if __name__ == "__main__":
     unittest.main()

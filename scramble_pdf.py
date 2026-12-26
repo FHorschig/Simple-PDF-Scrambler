@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
-"""Scramble text in banking PDFs while preserving numbers, currencies, and layout.
+"""Scramble text in banking PDFs and CSV statements while keeping numbers, currencies, and layout intact.
 
 Features:
 - Advances dates by a configurable offset (e.g. "3d 5m & 22y").
 - Scrambles names and alphabetic text with a keyed Vigenere-style substitution,
   preserving token count, character length, case, and cross-document consistency.
+- Replaces valid IBANs deterministically with valid test IBANs (configurable).
 - Keeps all numbers, currency amounts (dot/comma/apostrophe separated), and
-  adjacent ISO currency codes intact so statement totals still validate.
-- Redacts original text from the PDF content stream while preserving lines,
+  adjacent (or standalone CSV) ISO currency codes intact so totals still validate.
+- Redacts original text from PDF content streams while preserving lines,
   shading, images, and table column alignment.
+- Scrubs CSV statements with the exact same rules while preserving delimiter,
+  quoting style, encoding/BOM, and line endings.
 """
 
 import argparse
 import calendar
 import collections
+import csv
 import datetime
+import hashlib
+import io
 import os
 import re
 import sys
 import tempfile
 import unicodedata
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import fitz  # PyMuPDF
+import re2
 
 
 class DateOffset(NamedTuple):
@@ -447,7 +454,7 @@ def _collect_date_spans(
 ) -> List[_ReplacementSpan]:
     spans: List[_ReplacementSpan] = []
 
-    # 1. Text-month DMY (priority 1)
+    # 1. Text-month DMY (priority 2)
     for m in _TEXT_DMY_RE.finditer(text):
         d_str = m.group("d")
         mon_str = m.group("mon")
@@ -469,9 +476,9 @@ def _collect_date_spans(
             m.group("sep"),
             _format_year(ny, is_2d),
         )
-        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 1))
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 2))
 
-    # 2. Text-month MDY (priority 1)
+    # 2. Text-month MDY (priority 2)
     for m in _TEXT_MDY_RE.finditer(text):
         mon_str = m.group("mon")
         d_str = m.group("d")
@@ -493,9 +500,9 @@ def _collect_date_spans(
             m.group("sep2"),
             _format_year(ny, is_2d),
         )
-        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 1))
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 2))
 
-    # 3. ISO YYYY-MM-DD / YYYY/MM/DD (priority 2)
+    # 3. ISO YYYY-MM-DD / YYYY/MM/DD (priority 3)
     for m in _ISO_DATE_RE.finditer(text):
         y_str, sep, m_str, d_str = m.group("y"), m.group("sep"), m.group("m"), m.group("d")
         year, month, day = int(y_str), int(m_str), int(d_str)
@@ -505,9 +512,9 @@ def _collect_date_spans(
         repl = "{:04d}{}{}{}{}".format(
             ny, sep, _format_num_part(nm, m_str), sep, _format_num_part(nd, d_str)
         )
-        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 2))
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 3))
 
-    # 4. Dot full DD.MM.YYYY / DD.MM.YY (priority 2)
+    # 4. Dot full DD.MM.YYYY / DD.MM.YY (priority 3)
     for m in _DOT_FULL_DATE_RE.finditer(text):
         d_str, m_str, y_str = m.group("d"), m.group("m"), m.group("y")
         day, month = int(d_str), int(m_str)
@@ -520,9 +527,9 @@ def _collect_date_spans(
             _format_num_part(nm, m_str),
             _format_year(ny, is_2d),
         )
-        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 2))
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 3))
 
-    # 5. Slash/hyphen DD/MM/YYYY, MM/DD/YYYY, DD-MM-YYYY, etc. (priority 3)
+    # 5. Slash/hyphen DD/MM/YYYY, MM/DD/YYYY, DD-MM-YYYY, etc. (priority 4)
     for m in _SEP_FULL_DATE_RE.finditer(text):
         a_str, b_str, sep, y_str = m.group("a"), m.group("b"), m.group("sep"), m.group("y")
         a, b = int(a_str), int(b_str)
@@ -555,9 +562,9 @@ def _collect_date_spans(
                 sep,
                 _format_year(ny, is_2d),
             )
-        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 3))
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 4))
 
-    # 6. Short dot banking dates DD.MM. (priority 4)
+    # 6. Short dot banking dates DD.MM. (priority 5)
     for m in _DOT_SHORT_DATE_RE.finditer(text):
         d_str, m_str = m.group("d"), m.group("m")
         day, month = int(d_str), int(m_str)
@@ -565,8 +572,121 @@ def _collect_date_spans(
             continue
         _, nm, nd = shift_date(reference_year, month, day, date_offset)
         repl = "{:02d}.{:02d}.".format(nd, nm)
-        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 4))
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 5))
 
+    return spans
+
+
+def _make_re2_options() -> re2.Options:
+    opts = re2.Options()
+    opts.case_sensitive = False
+    opts.log_errors = False
+    return opts
+
+
+DEFAULT_TEST_IBANS: Tuple[str, ...] = (
+    "DE75512108001245126199",
+    "AT483200000012345864",
+    "CH5604835012345678009",
+    "FR7630006000011234567890189",
+)
+
+IBAN_RE2_PATTERN = (
+    r"\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}(?: \d{4}){1,6}(?: \d{1,4})?|[A-Z0-9]{11,30})\b"
+)
+_IBAN_RE2 = re2.compile(IBAN_RE2_PATTERN, options=_make_re2_options())
+
+
+def is_valid_iban(iban: str) -> bool:
+    """Validate an IBAN string using length, structure, and ISO 13616 MOD-97."""
+    s = "".join(iban.split()).upper()
+    if not (15 <= len(s) <= 34):
+        return False
+    if not (s[:2].isalpha() and s[2:4].isdigit() and s.isalnum()):
+        return False
+    if not all("0" <= c <= "9" or "A" <= c <= "Z" for c in s):
+        return False
+    rearranged = s[4:] + s[:4]
+    digits = "".join(str(ord(c) - 55) if "A" <= c <= "Z" else c for c in rearranged)
+    return int(digits) % 97 == 1
+
+
+def _normalize_test_ibans(ibans: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    if ibans is None:
+        return DEFAULT_TEST_IBANS
+    normalized: List[str] = []
+    for raw in ibans:
+        canon = "".join(raw.split()).upper()
+        if not is_valid_iban(canon):
+            raise ValueError("Invalid test IBAN (failed MOD-97 check): {!r}".format(raw))
+        normalized.append(canon)
+    if not normalized:
+        raise ValueError("Test IBAN pool must not be empty")
+    return tuple(normalized)
+
+
+def _format_replacement_iban(canonical_replacement: str, original_match: str) -> str:
+    if " " in original_match:
+        formatted = " ".join(
+            canonical_replacement[i : i + 4]
+            for i in range(0, len(canonical_replacement), 4)
+        )
+    else:
+        formatted = canonical_replacement
+    if original_match[:2].islower():
+        return formatted.lower()
+    return formatted
+
+
+def _select_test_iban(raw_iban: str, key: str, pool: Sequence[str]) -> str:
+    canonical = "".join(raw_iban.split()).upper()
+    digest = hashlib.sha256((key + "\0" + canonical).encode("utf-8")).digest()
+    chosen = pool[int.from_bytes(digest[:8], "big") % len(pool)]
+    return _format_replacement_iban(chosen, raw_iban)
+
+
+def _collect_iban_spans(
+    text: str, key: str, test_ibans: Sequence[str]
+) -> List[_ReplacementSpan]:
+    spans: List[_ReplacementSpan] = []
+    for m in _IBAN_RE2.finditer(text):
+        raw = m.group(0)
+        if not is_valid_iban(raw):
+            continue
+        repl = _select_test_iban(raw, key, test_ibans)
+        spans.append(_ReplacementSpan(m.start(), m.end(), repl, 1))
+    return spans
+
+
+def _compile_keep_regexes(
+    patterns: Optional[Sequence[Union[str, Any]]]
+) -> List[Any]:
+    if not patterns:
+        return []
+    opts = _make_re2_options()
+    compiled: List[Any] = []
+    for item in patterns:
+        if isinstance(item, str):
+            try:
+                compiled.append(re2.compile(item, options=opts))
+            except re2.error as exc:
+                raise ValueError(
+                    "Invalid RE2 keep-regex pattern {!r}: {}".format(item, exc)
+                )
+        else:
+            compiled.append(item)
+    return compiled
+
+
+def _collect_keep_regex_spans(
+    text: str, keep_regexes: Sequence[Any]
+) -> List[_ReplacementSpan]:
+    spans: List[_ReplacementSpan] = []
+    for pat in keep_regexes:
+        for m in pat.finditer(text):
+            if m.start() == m.end():
+                continue
+            spans.append(_ReplacementSpan(m.start(), m.end(), m.group(0), 0))
     return spans
 
 
@@ -574,11 +694,11 @@ def _collect_currency_spans(text: str) -> List[_ReplacementSpan]:
     spans: List[_ReplacementSpan] = []
     for m in _CURR_BEFORE_RE.finditer(text):
         spans.append(
-            _ReplacementSpan(m.start("code"), m.end("code"), m.group("code"), 5)
+            _ReplacementSpan(m.start("code"), m.end("code"), m.group("code"), 6)
         )
     for m in _CURR_AFTER_RE.finditer(text):
         spans.append(
-            _ReplacementSpan(m.start("code"), m.end("code"), m.group("code"), 5)
+            _ReplacementSpan(m.start("code"), m.end("code"), m.group("code"), 6)
         )
     return spans
 
@@ -602,6 +722,9 @@ def transform_text_with_mapping(
     date_order: str = "dmy",
     reference_year: Optional[int] = None,
     keep_currency_codes: bool = True,
+    keep_regexes: Optional[Sequence[Union[str, Any]]] = None,
+    replace_ibans: bool = True,
+    test_ibans: Optional[Sequence[str]] = None,
 ) -> Tuple[str, List[Tuple[int, int, int, int]]]:
     """Transform text and return (new_text, piece_map).
 
@@ -613,7 +736,13 @@ def transform_text_with_mapping(
     ref_year = (
         reference_year if reference_year is not None else datetime.date.today().year
     )
+    compiled_regexes = _compile_keep_regexes(keep_regexes)
     candidates = _collect_date_spans(text, date_offset, date_order, ref_year)
+    if compiled_regexes:
+        candidates.extend(_collect_keep_regex_spans(text, compiled_regexes))
+    if replace_ibans:
+        iban_pool = _normalize_test_ibans(test_ibans)
+        candidates.extend(_collect_iban_spans(text, scrambler.key, iban_pool))
     if keep_currency_codes:
         candidates.extend(_collect_currency_spans(text))
     protected = _select_non_overlapping(candidates)
@@ -654,8 +783,11 @@ def transform_text(
     date_order: str = "dmy",
     reference_year: Optional[int] = None,
     keep_currency_codes: bool = True,
+    keep_regexes: Optional[Sequence[Union[str, Any]]] = None,
+    replace_ibans: bool = True,
+    test_ibans: Optional[Sequence[str]] = None,
 ) -> str:
-    """Shift dates, preserve currency codes/numbers, and scramble remaining text."""
+    """Shift dates, replace IBANs, preserve currency codes/numbers/regex matches, and scramble text."""
     new_text, _ = transform_text_with_mapping(
         text,
         scrambler=scrambler,
@@ -663,6 +795,9 @@ def transform_text(
         date_order=date_order,
         reference_year=reference_year,
         keep_currency_codes=keep_currency_codes,
+        keep_regexes=keep_regexes,
+        replace_ibans=replace_ibans,
+        test_ibans=test_ibans,
     )
     return new_text
 
@@ -875,25 +1010,28 @@ def _extract_segments(page: fitz.Page) -> List[_Segment]:
     return segments
 
 
-def _detect_reference_year(doc: fitz.Document) -> int:
+def _detect_reference_year_from_text(text: str) -> int:
     date_years: collections.Counter = collections.Counter()
     fallback_years: collections.Counter = collections.Counter()
-    for page in doc:
-        text = page.get_text("text")
-        for m in _YEAR_HINT_RE.finditer(text):
-            if m.group("y1"):
-                date_years[int(m.group("y1"))] += 1
-            elif m.group("y2"):
-                date_years[int(m.group("y2"))] += 1
-            elif m.group("y3"):
-                date_years[int(m.group("y3"))] += 1
-            else:
-                fallback_years[int(m.group(0))] += 1
+    for m in _YEAR_HINT_RE.finditer(text):
+        if m.group("y1"):
+            date_years[int(m.group("y1"))] += 1
+        elif m.group("y2"):
+            date_years[int(m.group("y2"))] += 1
+        elif m.group("y3"):
+            date_years[int(m.group("y3"))] += 1
+        else:
+            fallback_years[int(m.group(0))] += 1
     if date_years:
         return date_years.most_common(1)[0][0]
     if fallback_years:
         return fallback_years.most_common(1)[0][0]
     return datetime.date.today().year
+
+
+def _detect_reference_year(doc: fitz.Document) -> int:
+    combined = "\n".join(page.get_text("text") for page in doc)
+    return _detect_reference_year_from_text(combined)
 
 
 def _map_old_index(
@@ -1074,6 +1212,9 @@ def _scrub_metadata(
     date_order: str,
     reference_year: int,
     keep_currency_codes: bool,
+    keep_regexes: Optional[Sequence[Any]] = None,
+    replace_ibans: bool = True,
+    test_ibans: Optional[Sequence[str]] = None,
 ) -> None:
     meta = dict(doc.metadata or {})
     if not meta:
@@ -1088,6 +1229,9 @@ def _scrub_metadata(
                 date_order=date_order,
                 reference_year=reference_year,
                 keep_currency_codes=keep_currency_codes,
+                keep_regexes=keep_regexes,
+                replace_ibans=replace_ibans,
+                test_ibans=test_ibans,
             )
     for field in ("creationDate", "modDate"):
         val = meta.get(field)
@@ -1109,6 +1253,9 @@ def scramble_pdf(
     reference_year: Optional[int] = None,
     keep_words: Optional[Set[str]] = None,
     keep_currency_codes: bool = True,
+    keep_regexes: Optional[Sequence[Union[str, Any]]] = None,
+    replace_ibans: bool = True,
+    test_ibans: Optional[Sequence[str]] = None,
     stream_mode: bool = False,
     scrub_metadata: bool = True,
     in_place: bool = False,
@@ -1118,6 +1265,10 @@ def scramble_pdf(
     if not os.path.isfile(input_path):
         raise FileNotFoundError("Input PDF not found: {}".format(input_path))
 
+    compiled_keep_regexes = _compile_keep_regexes(keep_regexes)
+    normalized_test_ibans = (
+        _normalize_test_ibans(test_ibans) if replace_ibans else None
+    )
     scrambler = VigenereScrambler(
         key=key,
         stream_mode=stream_mode,
@@ -1145,6 +1296,9 @@ def scramble_pdf(
                     date_order=date_order,
                     reference_year=ref_year,
                     keep_currency_codes=keep_currency_codes,
+                    keep_regexes=compiled_keep_regexes,
+                    replace_ibans=replace_ibans,
+                    test_ibans=normalized_test_ibans,
                 )
                 seg.new_text = new_text
                 seg.piece_map = piece_map
@@ -1184,6 +1338,9 @@ def scramble_pdf(
                 date_order=date_order,
                 reference_year=ref_year,
                 keep_currency_codes=keep_currency_codes,
+                keep_regexes=compiled_keep_regexes,
+                replace_ibans=replace_ibans,
+                test_ibans=normalized_test_ibans,
             )
 
         try:
@@ -1218,6 +1375,327 @@ def scramble_pdf(
     return changes
 
 
+# ---------------------------------------------------------------------------
+# CSV scrambling helpers & entry point
+# ---------------------------------------------------------------------------
+
+def _detect_input_format(input_path: str, fmt: str = "auto") -> str:
+    if fmt in ("pdf", "csv"):
+        return fmt
+    ext = os.path.splitext(input_path)[1].lower()
+    if ext == ".pdf":
+        return "pdf"
+    if ext in (".csv", ".tsv"):
+        return "csv"
+    with open(input_path, "rb") as fh:
+        header = fh.read(5)
+    return "pdf" if header == b"%PDF-" else "csv"
+
+
+def _decode_csv_bytes(raw: bytes, encoding: str = "auto") -> Tuple[str, str]:
+    if encoding != "auto":
+        return raw.decode(encoding), encoding
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp1252"), "cp1252"
+    except UnicodeDecodeError:
+        pass
+    return raw.decode("latin-1"), "latin-1"
+
+
+def _normalize_delimiter(delimiter: Optional[str]) -> Optional[str]:
+    if delimiter is None:
+        return None
+    if delimiter in ("\\t", "tab", "TAB"):
+        return "\t"
+    if len(delimiter) != 1:
+        raise ValueError(
+            "CSV delimiter must be a single character (or 'tab'/'\\t')"
+        )
+    return delimiter
+
+
+def _split_logical_csv_records(
+    text: str, quotechar: str = '"', limit: int = 50
+) -> List[str]:
+    records: List[str] = []
+    buf: List[str] = []
+    in_quotes = False
+    i = 0
+    n = len(text)
+    while i < n and len(records) < limit:
+        ch = text[i]
+        if ch == quotechar:
+            buf.append(ch)
+            if in_quotes and i + 1 < n and text[i + 1] == quotechar:
+                buf.append(quotechar)
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        elif not in_quotes and ch in ("\r", "\n"):
+            rec = "".join(buf)
+            if rec.strip():
+                records.append(rec)
+            buf = []
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 1
+        else:
+            buf.append(ch)
+        i += 1
+    if buf and len(records) < limit:
+        rec = "".join(buf)
+        if rec.strip():
+            records.append(rec)
+    return records
+
+
+def _count_unquoted_char(record: str, target: str, quotechar: str = '"') -> int:
+    count = 0
+    in_quotes = False
+    i = 0
+    n = len(record)
+    while i < n:
+        ch = record[i]
+        if ch == quotechar:
+            if in_quotes and i + 1 < n and record[i + 1] == quotechar:
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        elif not in_quotes and ch == target:
+            count += 1
+        i += 1
+    return count
+
+
+def _split_raw_csv_fields(
+    record: str, delimiter: str, quotechar: str = '"'
+) -> List[str]:
+    fields: List[str] = []
+    buf: List[str] = []
+    in_quotes = False
+    i = 0
+    n = len(record)
+    while i < n:
+        ch = record[i]
+        if ch == quotechar:
+            buf.append(ch)
+            if in_quotes and i + 1 < n and record[i + 1] == quotechar:
+                buf.append(quotechar)
+                i += 2
+                continue
+            in_quotes = not in_quotes
+        elif not in_quotes and ch == delimiter:
+            fields.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    fields.append("".join(buf))
+    return fields
+
+
+def _detect_csv_dialect(
+    text: str, delimiter: Optional[str] = None
+) -> Tuple[str, str, int, str]:
+    lineterminator = "\r\n" if "\r\n" in text else "\n"
+    quotechar = '"'
+    records = _split_logical_csv_records(text, quotechar=quotechar, limit=50)
+
+    if delimiter is not None:
+        delim = delimiter
+    else:
+        best_delim: Optional[str] = None
+        best_score = (0, 0)
+        for cand in (";", ",", "\t", "|"):
+            counts = [
+                _count_unquoted_char(rec, cand, quotechar=quotechar) for rec in records
+            ]
+            nonzero = [c for c in counts if c > 0]
+            if not nonzero:
+                continue
+            modal_count, modal_freq = collections.Counter(nonzero).most_common(1)[0]
+            score = (modal_freq, modal_freq * modal_count)
+            if score > best_score:
+                best_score = score
+                best_delim = cand
+        if best_delim is not None:
+            delim = best_delim
+        else:
+            try:
+                sample = "\n".join(records[:20])
+                delim = csv.Sniffer().sniff(sample, delimiters=";,|\t").delimiter
+            except csv.Error:
+                delim = ","
+
+    total_fields = 0
+    quoted_fields = 0
+    for rec in records:
+        for raw_field in _split_raw_csv_fields(rec, delim, quotechar=quotechar):
+            if not raw_field:
+                continue
+            total_fields += 1
+            if (
+                len(raw_field) >= 2
+                and raw_field[0] == quotechar
+                and raw_field[-1] == quotechar
+            ):
+                quoted_fields += 1
+
+    quoting = (
+        csv.QUOTE_ALL
+        if total_fields >= 2 and (quoted_fields / float(total_fields)) >= 0.8
+        else csv.QUOTE_MINIMAL
+    )
+    return delim, quotechar, quoting, lineterminator
+
+
+def _transform_csv_cell(
+    cell: str,
+    scrambler: VigenereScrambler,
+    date_offset: DateOffset,
+    date_order: str,
+    reference_year: int,
+    keep_currency_codes: bool,
+    keep_regexes: Sequence[Any],
+    replace_ibans: bool,
+    test_ibans: Optional[Sequence[str]],
+) -> str:
+    if keep_currency_codes and cell.strip() in _CURRENCY_CODES:
+        return cell
+    return transform_text(
+        cell,
+        scrambler=scrambler,
+        date_offset=date_offset,
+        date_order=date_order,
+        reference_year=reference_year,
+        keep_currency_codes=keep_currency_codes,
+        keep_regexes=keep_regexes,
+        replace_ibans=replace_ibans,
+        test_ibans=test_ibans,
+    )
+
+
+def scramble_csv(
+    input_path: str,
+    output_path: Optional[str],
+    key: str,
+    date_offset: DateOffset,
+    date_order: str = "dmy",
+    reference_year: Optional[int] = None,
+    keep_words: Optional[Set[str]] = None,
+    keep_currency_codes: bool = True,
+    keep_regexes: Optional[Sequence[Union[str, Any]]] = None,
+    replace_ibans: bool = True,
+    test_ibans: Optional[Sequence[str]] = None,
+    stream_mode: bool = False,
+    delimiter: Optional[str] = None,
+    encoding: str = "auto",
+    keep_header: bool = False,
+    in_place: bool = False,
+    dry_run: bool = False,
+) -> List[Tuple[int, str, str]]:
+    """Scramble a CSV file with the same rules as PDF and return (row_num, old_cell, new_cell) changes."""
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError("Input CSV not found: {}".format(input_path))
+
+    compiled_keep_regexes = _compile_keep_regexes(keep_regexes)
+    normalized_test_ibans = (
+        _normalize_test_ibans(test_ibans) if replace_ibans else None
+    )
+    norm_delim = _normalize_delimiter(delimiter)
+    scrambler = VigenereScrambler(
+        key=key,
+        stream_mode=stream_mode,
+        keep_words=keep_words,
+    )
+
+    with open(input_path, "rb") as fh:
+        raw_bytes = fh.read()
+    text, used_encoding = _decode_csv_bytes(raw_bytes, encoding=encoding)
+    delim, quotechar, quoting, lineterminator = _detect_csv_dialect(
+        text, delimiter=norm_delim
+    )
+    ref_year = (
+        reference_year
+        if reference_year is not None
+        else _detect_reference_year_from_text(text)
+    )
+
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim, quotechar=quotechar)
+    out_rows: List[List[str]] = []
+    changes: List[Tuple[int, str, str]] = []
+    seen_non_empty_row = False
+
+    for row_idx, row in enumerate(reader):
+        has_content = any(c.strip() for c in row)
+        if keep_header and not seen_non_empty_row and has_content:
+            seen_non_empty_row = True
+            out_rows.append(list(row))
+            continue
+        if has_content:
+            seen_non_empty_row = True
+
+        new_row: List[str] = []
+        for cell in row:
+            new_cell = _transform_csv_cell(
+                cell,
+                scrambler=scrambler,
+                date_offset=date_offset,
+                date_order=date_order,
+                reference_year=ref_year,
+                keep_currency_codes=keep_currency_codes,
+                keep_regexes=compiled_keep_regexes,
+                replace_ibans=replace_ibans,
+                test_ibans=normalized_test_ibans,
+            )
+            if new_cell != cell:
+                changes.append((row_idx + 1, cell, new_cell))
+            new_row.append(new_cell)
+        out_rows.append(new_row)
+
+    if dry_run:
+        return changes
+
+    out_buf = io.StringIO(newline="")
+    writer = csv.writer(
+        out_buf,
+        delimiter=delim,
+        quotechar=quotechar,
+        quoting=quoting,
+        lineterminator=lineterminator,
+    )
+    writer.writerows(out_rows)
+    encoded = out_buf.getvalue().encode(used_encoding)
+
+    if in_place:
+        parent = os.path.dirname(os.path.abspath(input_path))
+        fd, tmp_path = tempfile.mkstemp(prefix=".scramble_", suffix=".csv", dir=parent)
+        os.close(fd)
+        try:
+            with open(tmp_path, "wb") as fh:
+                fh.write(encoded)
+            os.replace(tmp_path, input_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    else:
+        if not output_path:
+            stem, ext = os.path.splitext(input_path)
+            output_path = "{}_scrambled{}".format(stem, ext or ".csv")
+        with open(output_path, "wb") as fh:
+            fh.write(encoded)
+
+    return changes
+
+
 def _load_keep_words(
     keep_args: Optional[Sequence[Sequence[str]]], keep_file: Optional[str]
 ) -> Set[str]:
@@ -1238,29 +1716,72 @@ def _load_keep_words(
     return words
 
 
+def _load_keep_regexes(
+    regex_args: Optional[Sequence[str]], regex_file: Optional[str]
+) -> List[Any]:
+    patterns: List[str] = []
+    if regex_args:
+        for pat in regex_args:
+            if pat:
+                patterns.append(pat)
+    if regex_file:
+        with open(regex_file, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip("\r\n")
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                patterns.append(line)
+    return _compile_keep_regexes(patterns)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Scramble text in a banking PDF using a keyed Vigenere substitution "
-            "while keeping numbers and currency amounts intact and shifting dates."
+            "Scramble text in a banking PDF or CSV statement using a keyed Vigenere "
+            "substitution while keeping numbers and currency amounts intact, "
+            "replacing valid IBANs, and shifting dates."
         )
     )
-    parser.add_argument("input", help="Path to the input PDF file.")
+    parser.add_argument("input", help="Path to the input PDF or CSV file.")
     parser.add_argument(
         "output_pos",
         nargs="?",
         metavar="output",
-        help="Optional output PDF path (default: <input_stem>_scrambled.pdf).",
+        help="Optional output path (default: <input_stem>_scrambled.<ext>).",
     )
     out_group = parser.add_mutually_exclusive_group()
     out_group.add_argument(
-        "-o", "--output", help="Output PDF path."
+        "-o", "--output", help="Output PDF or CSV path."
     )
     out_group.add_argument(
         "-i",
         "--in-place",
         action="store_true",
-        help="Overwrite the input PDF atomically.",
+        help="Overwrite the input file atomically.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("auto", "pdf", "csv"),
+        default="auto",
+        help="Input file format (default: auto-detect by extension/header).",
+    )
+    parser.add_argument(
+        "--delimiter",
+        default=None,
+        metavar="CHAR",
+        help="CSV delimiter override, e.g. ';', ',', or 'tab' (default: auto-detect).",
+    )
+    parser.add_argument(
+        "--encoding",
+        default="auto",
+        metavar="ENC",
+        help="CSV text encoding, e.g. utf-8, utf-8-sig, cp1252 (default: auto-detect).",
+    )
+    parser.add_argument(
+        "--keep-header",
+        action="store_true",
+        help="Keep the first non-empty row of a CSV unscrambled.",
     )
     parser.add_argument(
         "-k",
@@ -1299,6 +1820,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="File with one word per line to keep unscrambled (# comments allowed).",
     )
     parser.add_argument(
+        "--keep-regex",
+        action="append",
+        default=None,
+        metavar="PATTERN",
+        help="Case-insensitive RE2 regex pattern whose matches are kept unscrambled (repeatable).",
+    )
+    parser.add_argument(
+        "--keep-regex-file",
+        default=None,
+        metavar="PATH",
+        help="File with one case-insensitive RE2 regex per line to keep unscrambled (# comments allowed).",
+    )
+    parser.add_argument(
+        "--test-ibans",
+        nargs="+",
+        default=None,
+        metavar="IBAN",
+        help="Valid test IBAN pool used to replace detected IBANs (default: built-in DE/AT/CH/FR test IBANs).",
+    )
+    parser.add_argument(
+        "--no-replace-ibans",
+        action="store_true",
+        help="Do not replace detected IBANs with test IBANs.",
+    )
+    parser.add_argument(
         "--no-keep-currency-codes",
         action="store_true",
         help="Scramble ISO currency codes (EUR, USD, etc.) instead of keeping them.",
@@ -1332,36 +1878,66 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     output_path = args.output or args.output_pos
     try:
+        input_fmt = _detect_input_format(args.input, args.format)
         offset = parse_date_offset(args.date_offset)
         keep_words = _load_keep_words(args.keep, args.keep_file)
-        changes = scramble_pdf(
-            input_path=args.input,
-            output_path=output_path,
-            key=args.key,
-            date_offset=offset,
-            date_order=args.date_order,
-            reference_year=args.reference_year,
-            keep_words=keep_words,
-            keep_currency_codes=not args.no_keep_currency_codes,
-            stream_mode=args.stream_key,
-            scrub_metadata=not args.no_scrub_metadata,
-            in_place=args.in_place,
-            dry_run=args.dry_run,
-        )
+        keep_regexes = _load_keep_regexes(args.keep_regex, args.keep_regex_file)
+        if input_fmt == "csv":
+            changes = scramble_csv(
+                input_path=args.input,
+                output_path=output_path,
+                key=args.key,
+                date_offset=offset,
+                date_order=args.date_order,
+                reference_year=args.reference_year,
+                keep_words=keep_words,
+                keep_currency_codes=not args.no_keep_currency_codes,
+                keep_regexes=keep_regexes,
+                replace_ibans=not args.no_replace_ibans,
+                test_ibans=args.test_ibans,
+                stream_mode=args.stream_key,
+                delimiter=args.delimiter,
+                encoding=args.encoding,
+                keep_header=args.keep_header,
+                in_place=args.in_place,
+                dry_run=args.dry_run,
+            )
+        else:
+            changes = scramble_pdf(
+                input_path=args.input,
+                output_path=output_path,
+                key=args.key,
+                date_offset=offset,
+                date_order=args.date_order,
+                reference_year=args.reference_year,
+                keep_words=keep_words,
+                keep_currency_codes=not args.no_keep_currency_codes,
+                keep_regexes=keep_regexes,
+                replace_ibans=not args.no_replace_ibans,
+                test_ibans=args.test_ibans,
+                stream_mode=args.stream_key,
+                scrub_metadata=not args.no_scrub_metadata,
+                in_place=args.in_place,
+                dry_run=args.dry_run,
+            )
     except Exception as exc:
         print("Error: {}".format(exc), file=sys.stderr)
         return 1
 
+    prefix = "r" if input_fmt == "csv" else "p"
+    unit = "cells" if input_fmt == "csv" else "segments"
     if args.dry_run:
-        for page_num, old_txt, new_txt in changes:
-            print("[p{}] {!r} -> {!r}".format(page_num, old_txt, new_txt))
-        print("Total changed segments: {}".format(len(changes)))
+        for loc_num, old_txt, new_txt in changes:
+            print("[{}{}] {!r} -> {!r}".format(prefix, loc_num, old_txt, new_txt))
+        print("Total changed {}: {}".format(unit, len(changes)))
     else:
+        default_ext = ".csv" if input_fmt == "csv" else ".pdf"
+        stem, ext = os.path.splitext(args.input)
         target = args.input if args.in_place else (
             output_path
-            or "{}_scrambled{}".format(*os.path.splitext(args.input))
+            or "{}_scrambled{}".format(stem, ext or default_ext)
         )
-        print("Wrote {} ({} changed segments)".format(target, len(changes)))
+        print("Wrote {} ({} changed {})".format(target, len(changes), unit))
     return 0
 
 
